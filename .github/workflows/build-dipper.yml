@@ -1,0 +1,266 @@
+name: Build ReSukiSU + SUSFS kernel for Xiaomi Mi 8 (dipper, MIUI 12.5 / Android 10)
+
+# 针对小米 8 (dipper) MIUI 12.5 (V12.5.2.0.QEACNXM, Android 10, Linux 4.9.186)：
+#   - 默认内置小米官方开源的 WLAN (qcacld-3.0) + Audio (techpack/audio) 驱动，
+#     避免因 vermagic/符号不匹配导致 MIUI 12.5 刷完无 Wi-Fi / 无声音。
+#   - 集成 ReSukiSU (BakaSU) + SUSFS v2.4.0 (kernel 4.9 inline hook)。
+#   - 同时产出 AnyKernel3 刷机包 与 裸 Image.gz-dtb（用于本地重打包 boot.img 做 fastboot boot 测试）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: "构建哪个变体"
+        type: choice
+        options: [susfs, both, nosusfs]
+        default: susfs
+        required: true
+      builtin_drivers:
+        description: "内置 MIUI 12.5 官方 WLAN + Audio 驱动（保留 MIUI 12.5 强烈建议开启）"
+        type: boolean
+        default: true
+        required: true
+      kernel_repo:
+        description: "内核源码仓库"
+        default: "https://github.com/MiCode/Xiaomi_Kernel_OpenSource.git"
+        required: true
+      kernel_branch:
+        description: "内核分支（Android 10 官方开源树 = dipper-q-oss, 4.9.186）"
+        default: "dipper-q-oss"
+        required: true
+      kernel_defconfig:
+        description: "defconfig"
+        default: "dipper_user_defconfig"
+        required: true
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.variant }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: ${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.variant != 'both') && fromJSON(format('["{0}"]', github.event.inputs.variant)) || fromJSON('["susfs","nosusfs"]') }}
+    env:
+      ARCH: arm64
+      BOARD_PLATFORM: sdm845
+      CROSS_COMPILE: aarch64-linux-gnu-
+      CROSS_COMPILE_ARM32: arm-linux-gnueabi-
+      KERNEL_REPO: ${{ github.event.inputs.kernel_repo || 'https://github.com/MiCode/Xiaomi_Kernel_OpenSource.git' }}
+      KERNEL_BRANCH: ${{ github.event.inputs.kernel_branch || 'dipper-q-oss' }}
+      DEFCONFIG: ${{ github.event.inputs.kernel_defconfig || 'dipper_user_defconfig' }}
+      BUILTIN_DRIVERS: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.builtin_drivers || 'true' }}
+      AUDIO_REPO: https://github.com/MiCode/vendor_qcom_opensource_audio-kernel.git
+      AUDIO_REV: 27531fc846efac18206c65e0c09ad36cce514c76
+      WLAN_REPO: https://github.com/MiCode/vendor_qcom_opensource_wlan.git
+      WLAN_REV: e9c485b6ff4282c649ea4cff5116a613b0678cb4
+    steps:
+      - name: Checkout build scripts
+        uses: actions/checkout@v4
+
+      - name: Install host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            git flex bison bc cpio zip unzip rsync libssl-dev libelf-dev \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi python3 make curl
+
+      - name: Clone kernel source
+        run: |
+          git clone --depth=1 --single-branch -b "$KERNEL_BRANCH" "$KERNEL_REPO" kernel
+          echo "kernel_commit=$(git -C kernel rev-parse HEAD)" >> "$GITHUB_ENV"
+          head -4 kernel/Makefile
+
+      - name: Fetch pinned MiCode Audio & WLAN drivers (MIUI 12.5 builtin)
+        if: env.BUILTIN_DRIVERS == 'true'
+        run: |
+          fetch_pinned() {
+            local repo=$1 rev=$2 dest=$3
+            rm -rf "$dest"
+            git init -q "$dest"
+            git -C "$dest" remote add origin "$repo"
+            git -C "$dest" fetch --depth=1 origin "$rev"
+            git -C "$dest" checkout -q --detach FETCH_HEAD
+            test "$(git -C "$dest" rev-parse HEAD)" = "$rev"
+          }
+          fetch_pinned "$AUDIO_REPO" "$AUDIO_REV" kernel/techpack/audio
+          fetch_pinned "$WLAN_REPO" "$WLAN_REV" wlan-src
+
+      - name: Clone ReSukiSU (BakaSU)
+        run: |
+          # ReSukiSU/ReSukiSU 已更名为 Baka-SU/BakaSU（301 重定向）
+          git clone https://github.com/Baka-SU/BakaSU kernel/KernelSU
+          echo "ksu_commit=$(git -C kernel/KernelSU rev-parse HEAD)" >> "$GITHUB_ENV"
+          git -C kernel/KernelSU log -1 --format='%h %ad %s' --date=short
+
+      # ---------- 不含 SUSFS：手动钩子模式 ----------
+      - name: Integrate KernelSU (manual hook, no SUSFS)
+        if: matrix.variant == 'nosusfs'
+        run: python3 scripts/integrate_ksu.py kernel
+
+      # ---------- 含 SUSFS：SUSFS v2.4.0 4.9 内核补丁 + BakaSU inline hook 注入 ----------
+      - name: Integrate SUSFS + KernelSU inline hook
+        if: matrix.variant == 'susfs'
+        run: bash scripts/integrate_susfs.sh kernel
+
+      - name: Integrate builtin WLAN + Audio drivers and boot_wlan trigger
+        if: env.BUILTIN_DRIVERS == 'true'
+        run: python3 scripts/integrate_builtin_drivers.py kernel wlan-src
+
+      - name: Configure kernel
+        run: |
+          cd kernel
+          scripts/config --file .config 2>/dev/null || true
+          make O=out "$DEFCONFIG"
+          SC="scripts/config --file out/.config"
+          $SC --enable KSU
+          $SC --enable KALLSYMS
+          $SC --enable KALLSYMS_ALL
+          $SC --disable KSU_TRACEPOINT_HOOK
+          $SC --disable COMPAT_VDSO
+          if [ "$BUILTIN_DRIVERS" = "true" ]; then
+            $SC --enable STAGING
+            $SC --enable QCA_CLD_WLAN
+          fi
+          if [ "${{ matrix.variant }}" = "susfs" ]; then
+            $SC --disable KSU_MANUAL_HOOK
+            $SC --enable KSU_SUSFS
+            for o in SUS_PATH SUS_MOUNT SUS_KSTAT SPOOF_UNAME ENABLE_LOG \
+                     HIDE_KSU_SUSFS_SYMBOLS SPOOF_CMDLINE_OR_BOOTCONFIG OPEN_REDIRECT SUS_MAP; do
+              $SC --enable "KSU_SUSFS_$o"
+            done
+          else
+            $SC --disable KSU_SUSFS
+            $SC --enable KSU_MANUAL_HOOK
+            $SC --enable KSU_MANUAL_HOOK_AUTO_SETUID_HOOK
+            $SC --enable KSU_MANUAL_HOOK_AUTO_INITRC_HOOK
+            $SC --enable KSU_MANUAL_HOOK_AUTO_INPUT_HOOK
+          fi
+          make O=out olddefconfig
+          if [ "$BUILTIN_DRIVERS" = "true" ]; then
+            grep -qx 'CONFIG_QCA_CLD_WLAN=y' out/.config
+          fi
+          grep -E '^CONFIG_(KSU|KSU_MANUAL_HOOK|KSU_SUSFS|KALLSYMS_ALL|QCA_CLD_WLAN)' out/.config | sort
+
+      - name: Build kernel
+        run: |
+          cd kernel
+          # CC 覆盖：小米 CAF 树的 Makefile 用 scripts/gcc-wrapper.py 包装 CC（依赖 python2），CI 上无 python2
+          make O=out -j"$(nproc)" \
+               CC="${CROSS_COMPILE}gcc" \
+               KCFLAGS="-Wno-error" HOSTCFLAGS="-fcommon"
+          ls -la out/arch/arm64/boot/
+
+      - name: Verify built symbols (SUSFS + builtin WLAN/Audio)
+        run: |
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+
+          smap = Path("kernel/out/System.map").read_text(encoding="utf-8", errors="ignore")
+          cfg = Path("kernel/out/.config").read_text(encoding="utf-8", errors="ignore")
+
+          if os.environ.get("BUILTIN_DRIVERS") == "true":
+              assert re.search(r"^CONFIG_QCA_CLD_WLAN=y$", cfg, re.M), "CONFIG_QCA_CLD_WLAN=y missing"
+              required_drv = [
+                  "__initcall_hdd_module_init6",
+                  "__initcall_tavil_codec_driver_init6",
+                  "__initcall_sdm845_asoc_machine_driver_init6",
+              ]
+              missing_drv = [s for s in required_drv if not re.search(rf"\b{s}$", smap, re.M)]
+              assert not missing_drv, f"Missing builtin driver initcalls: {missing_drv}"
+              print("[+] Builtin WLAN & Audio initcalls verified:", required_drv)
+
+          if "${{ matrix.variant }}" == "susfs":
+              assert re.search(r"^CONFIG_KSU_SUSFS=y$", cfg, re.M), "CONFIG_KSU_SUSFS=y missing"
+              required_susfs = [
+                  "susfs_init",
+                  "susfs_add_sus_path",
+                  "susfs_show_version",
+                  "ksu_handle_setresuid",
+              ]
+              missing_susfs = [s for s in required_susfs if not re.search(rf"\b{s}$", smap, re.M)]
+              assert not missing_susfs, f"Missing SUSFS symbols: {missing_susfs}"
+              print("[+] SUSFS & BakaSU symbols verified:", required_susfs)
+          PY
+
+      - name: Package AnyKernel3 and standalone Image.gz-dtb
+        run: |
+          mkdir -p dist
+          cp kernel/out/arch/arm64/boot/Image.gz-dtb "dist/Image.gz-dtb-${{ matrix.variant }}"
+          cp kernel/out/.config "dist/kernel-${{ matrix.variant }}.config"
+
+          curl -Lo ak3.zip https://github.com/osm0sis/AnyKernel3/archive/refs/heads/master.zip
+          unzip -q ak3.zip
+          mv AnyKernel3-master AnyKernel3
+          cd AnyKernel3
+          rm -rf .git* README.md *placeholder
+          cp ../kernel/out/arch/arm64/boot/Image.gz-dtb .
+          [ -f ../kernel/out/arch/arm64/boot/dtbo.img ] && cp ../kernel/out/arch/arm64/boot/dtbo.img . || true
+          cat > anykernel.sh <<'EOF'
+          properties() { '
+          kernel.string=ReSukiSU + SUSFS kernel for Xiaomi Mi 8 (dipper, MIUI 12.5)
+          do.devicecheck=1
+          do.modules=0
+          do.cleanup=1
+          do.cleanuponabort=1
+          device.name1=dipper
+          device.name2=Mi 8
+          '; }
+          block=auto
+          is_slot_device=auto
+          ramdisk_compression=auto
+          patch_vbmeta_flag=auto
+          . tools/ak3-core.sh
+          split_boot
+          flash_boot
+          EOF
+          zip -r9 "../dist/dipper-resukisu-${{ matrix.variant }}.zip" * -x .git README.md '*placeholder' || \
+          zip -r9 "../dist/dipper-resukisu-${{ matrix.variant }}.zip" .
+          cd ..
+          (cd dist && sha256sum * > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Upload artifact (short retention)
+        uses: actions/upload-artifact@v4
+        with:
+          name: dipper-resukisu-${{ matrix.variant }}
+          path: dist/
+          retention-days: 7
+          compression-level: 0
+
+      - name: Publish to release (workflow_dispatch)
+        if: github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest-${{ matrix.variant }}
+          name: "dipper ReSukiSU MIUI 12.5 build (${{ matrix.variant }})"
+          prerelease: true
+          overwrite_files: true
+          files: dist/*
+          body: |
+            Xiaomi Mi 8 (dipper) / MIUI 12.5 (Android 10) / Linux 4.9.186
+            kernel: ${{ env.KERNEL_BRANCH }} @ ${{ env.kernel_commit }}
+            ReSukiSU(BakaSU): ${{ env.ksu_commit }}
+            builtin_drivers (WLAN + Audio): ${{ env.BUILTIN_DRIVERS }}
+            variant: ${{ matrix.variant }}
+            built: ${{ github.run_number }} @ ${{ github.sha }}
+
+      - name: Attach to release (tag push)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          body: |
+            Xiaomi Mi 8 (dipper) / MIUI 12.5 (Android 10) / Linux 4.9.186
+            kernel: ${{ env.KERNEL_BRANCH }} @ ${{ env.kernel_commit }}
+            ReSukiSU(BakaSU): ${{ env.ksu_commit }}
+            builtin_drivers (WLAN + Audio): ${{ env.BUILTIN_DRIVERS }}
+            variant: ${{ matrix.variant }}
