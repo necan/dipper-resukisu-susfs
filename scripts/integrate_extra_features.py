@@ -63,6 +63,25 @@ def integrate_r8152(kernel: Path, r8152_src: Path) -> dict:
     ver_match = re.search(r'#define\s+DRIVER_VERSION\s+(.+)', c_text)
     version = ver_match.group(1).strip() if ver_match else "unknown"
 
+    # Linux < 5.5 lacks skb_queue_len_lockless(), which r8152 v2.22.1 uses in rtl_enable()
+    compat_h = dst_dir / "compatibility.h"
+    compat_text = compat_h.read_text(encoding="utf-8", errors="ignore")
+    if "skb_queue_len_lockless" not in compat_text:
+        helper = (
+            "\n#if LINUX_VERSION_CODE < KERNEL_VERSION(5,5,0)\n"
+            "static inline __u32 skb_queue_len_lockless(const struct sk_buff_head *list_)\n"
+            "{\n"
+            "\treturn READ_ONCE(list_->qlen);\n"
+            "}\n"
+            "#endif\n"
+        )
+        anchor = "#endif /* LINUX_COMPATIBILITY_H */"
+        if anchor in compat_text:
+            compat_text = compat_text.replace(anchor, helper + "\n" + anchor, 1)
+        else:
+            compat_text += helper
+        compat_h.write_text(compat_text, encoding="utf-8", newline="\n")
+
     mk = dst_dir / "Makefile"
     mk_text = mk.read_text(encoding="utf-8")
     cflags_line = (
@@ -174,6 +193,31 @@ def strip_dirty_version(kernel: Path) -> dict:
     return {"file": "scripts/setlocalversion", "replaced_occurrences": 0, "status": "already_stripped"}
 
 
+def fixup_susfs_nolog(kernel: Path) -> dict:
+    """SUSFS v2.4.0 omits SUSFS_LOGI_RL/SUSFS_LOGE_RL stubs when CONFIG_KSU_SUSFS_ENABLE_LOG=n."""
+    susfs_c = kernel / "fs/susfs.c"
+    if not susfs_c.is_file():
+        return {"file": "fs/susfs.c", "status": "not_present"}
+    text = susfs_c.read_text(encoding="utf-8", errors="ignore")
+    old = "#else\n#define SUSFS_LOGI(fmt, ...) \n#define SUSFS_LOGE(fmt, ...) \n#endif"
+    old_stripped = "#else\n#define SUSFS_LOGI(fmt, ...)\n#define SUSFS_LOGE(fmt, ...)\n#endif"
+    new = (
+        "#else\n"
+        "#define SUSFS_LOGI(fmt, ...)\n"
+        "#define SUSFS_LOGE(fmt, ...)\n"
+        "#define SUSFS_LOGI_RL(fmt, ...)\n"
+        "#define SUSFS_LOGE_RL(fmt, ...)\n"
+        "#endif"
+    )
+    if "#define SUSFS_LOGI_RL(fmt, ...)\n#define SUSFS_LOGE_RL(fmt, ...)\n#endif" in text:
+        return {"file": "fs/susfs.c", "status": "already_fixed"}
+    for candidate in (old, old_stripped):
+        if candidate in text:
+            susfs_c.write_text(text.replace(candidate, new, 1), encoding="utf-8", newline="\n")
+            return {"file": "fs/susfs.c", "status": "fixed"}
+    return {"file": "fs/susfs.c", "status": "pattern_not_needed"}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("kernel", type=Path, help="Path to kernel source tree")
@@ -194,6 +238,7 @@ def main() -> None:
         report["wireguard"] = integrate_wireguard(kernel, args.wireguard.resolve())
     if not args.no_strip_dirty:
         report["strip_dirty"] = strip_dirty_version(kernel)
+    report["susfs_nolog_fix"] = fixup_susfs_nolog(kernel)
 
     (kernel / "extra-features-report.json").write_text(
         json.dumps(report, indent=2) + "\n", encoding="utf-8", newline="\n"
