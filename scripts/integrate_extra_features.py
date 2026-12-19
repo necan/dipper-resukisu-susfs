@@ -3,7 +3,8 @@
   1. Realtek USB 1G/2.5G Ethernet (wget/realtek-r8152-linux -> drivers/net/usb/)
   2. exFAT filesystem (arter97/exfat-linux -> fs/exfat/)
   3. WireGuard VPN (WireGuard/wireguard-linux-compat -> net/wireguard/)
-  4. Strip '-dirty' localversion suffix from scripts/setlocalversion
+  4. Strip '-dirty' and '+' localversion suffixes from scripts/setlocalversion
+  5. Sanitize /proc/config.gz (kernel/Makefile) to hide KSU/SUSFS & satisfy Android VINTF (SYSVIPC=n)
 """
 import argparse
 import json
@@ -185,12 +186,77 @@ def strip_dirty_version(kernel: Path) -> dict:
     if not slv.is_file():
         raise RuntimeError(f"Missing {slv}")
     text = slv.read_text(encoding="utf-8")
-    target = "printf '%s' -dirty"
-    count = text.count(target)
-    if count > 0:
-        slv.write_text(text.replace(target, "printf '%s' ''"), encoding="utf-8", newline="\n")
-        return {"file": "scripts/setlocalversion", "replaced_occurrences": count}
-    return {"file": "scripts/setlocalversion", "replaced_occurrences": 0, "status": "already_stripped"}
+    dirty_target = "printf '%s' -dirty"
+    dirty_count = text.count(dirty_target)
+    if dirty_count > 0:
+        text = text.replace(dirty_target, "printf '%s' ''")
+
+    plus_target = 'res="$res${scm:++}"'
+    plus_count = text.count(plus_target)
+    if plus_count > 0:
+        text = text.replace(plus_target, 'res="$res"')
+
+    if dirty_count > 0 or plus_count > 0:
+        slv.write_text(text, encoding="utf-8", newline="\n")
+        return {
+            "file": "scripts/setlocalversion",
+            "dirty_replaced": dirty_count,
+            "plus_replaced": plus_count,
+        }
+    return {
+        "file": "scripts/setlocalversion",
+        "dirty_replaced": 0,
+        "plus_replaced": 0,
+        "status": "already_stripped",
+    }
+
+
+def patch_ikconfig_sanitize(kernel: Path) -> dict:
+    """Keep /proc/config.gz readable for Android VINTF while stripping KSU/SUSFS lines
+    and reporting CONFIG_SYSVIPC as unset (real running kernel keeps CONFIG_SYSVIPC=y for Docker).
+    """
+    helper = kernel / "kernel/sanitize_ikconfig.sh"
+    helper.write_text(
+        "#!/bin/sh\n"
+        "set -eu\n"
+        "sed -E \\\n"
+        "  -e '/^(# )?CONFIG_(KSU|SUSFS)/d' \\\n"
+        "  -e '/^# (KernelSU|Repo:.*susfs)/Id' \\\n"
+        "  -e 's/^CONFIG_SYSVIPC=y$/# CONFIG_SYSVIPC is not set/' \\\n"
+        "  -e 's/^CONFIG_SYSVIPC_SYSCTL=y$/# CONFIG_SYSVIPC_SYSCTL is not set/' \\\n"
+        '  "$1" | gzip -n -f -9 > "$2"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    helper.chmod(0o755)
+
+    mk = kernel / "kernel/Makefile"
+    if not mk.is_file():
+        raise RuntimeError(f"Missing {mk}")
+    text = mk.read_text(encoding="utf-8")
+    if "sanitize_ikconfig.sh" in text:
+        return {"file": "kernel/Makefile", "helper": "kernel/sanitize_ikconfig.sh", "status": "already_patched"}
+
+    old_block = (
+        "targets += config_data.gz\n"
+        "$(obj)/config_data.gz: $(KCONFIG_CONFIG) FORCE\n"
+        "\t$(call if_changed,gzip)\n"
+    )
+    new_block = (
+        "quiet_cmd_ikconfig_gzip = GZIP    $@\n"
+        "      cmd_ikconfig_gzip = $(CONFIG_SHELL) $(srctree)/kernel/sanitize_ikconfig.sh $< $@\n\n"
+        "targets += config_data.gz\n"
+        "$(obj)/config_data.gz: $(KCONFIG_CONFIG) FORCE\n"
+        "\t$(call if_changed,ikconfig_gzip)\n"
+    )
+    replace_once(mk, old_block, new_block)
+    return {
+        "file": "kernel/Makefile",
+        "helper": "kernel/sanitize_ikconfig.sh",
+        "status": "patched",
+        "hidden_patterns": ["CONFIG_KSU*", "CONFIG_SUSFS*", "# KernelSU*"],
+        "vintf_spoofed_unset": ["CONFIG_SYSVIPC", "CONFIG_SYSVIPC_SYSCTL"],
+    }
 
 
 def fixup_susfs_nolog(kernel: Path) -> dict:
@@ -224,7 +290,8 @@ def main() -> None:
     parser.add_argument("--r8152", type=Path, help="Path to realtek-r8152-linux checkout")
     parser.add_argument("--exfat", type=Path, help="Path to arter97/exfat-linux checkout")
     parser.add_argument("--wireguard", type=Path, help="Path to wireguard-linux-compat checkout")
-    parser.add_argument("--no-strip-dirty", action="store_true", help="Do not strip -dirty suffix")
+    parser.add_argument("--no-strip-dirty", action="store_true", help="Do not strip -dirty/+ suffixes")
+    parser.add_argument("--no-sanitize-ikconfig", action="store_true", help="Do not sanitize /proc/config.gz")
     args = parser.parse_args()
 
     kernel = args.kernel.resolve()
@@ -238,6 +305,8 @@ def main() -> None:
         report["wireguard"] = integrate_wireguard(kernel, args.wireguard.resolve())
     if not args.no_strip_dirty:
         report["strip_dirty"] = strip_dirty_version(kernel)
+    if not args.no_sanitize_ikconfig:
+        report["ikconfig_sanitize"] = patch_ikconfig_sanitize(kernel)
     report["susfs_nolog_fix"] = fixup_susfs_nolog(kernel)
 
     (kernel / "extra-features-report.json").write_text(

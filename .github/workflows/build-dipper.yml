@@ -5,7 +5,7 @@ name: Build ReSukiSU + SUSFS kernel for Xiaomi Mi 8 (dipper, MIUI 12.5 / Android
 #     避免因 vermagic/符号不匹配导致 MIUI 12.5 刷完无 Wi-Fi / 无声音。
 #   - 集成 ReSukiSU (BakaSU) + SUSFS v2.4.0 (kernel 4.9 inline hook)。
 #   - 可选（默认开启）增强特性包：
-#       * 隐蔽构建身份（去掉 -dirty / 伪装构建者 / 关闭 /proc/config.gz / 可控 SUSFS 日志）
+#       * 隐蔽构建身份（去掉 -dirty/+ / 伪装构建者 / 净化 /proc/config.gz 兼容 VINTF / 可控 SUSFS 日志）
 #       * 网络与内存增强（TCP BBR + FQ、WireGuard 内核态、nftables 全套、ZRAM LZ4 + Writeback）
 #       * Realtek USB 1G/2.5G 网卡（RTL8152/8153/8156/8156B/8157 移植 v2.22.1 + 常见 USB 网卡）
 #       * 存储与镜像（arter97 exFAT + NTFS 读写 + ISO9660/Joliet/ZISOFS + UDF + Loop + FUSE）
@@ -203,10 +203,12 @@ jobs:
           fi
 
           if [ "$EXTRA_FEATURES" = "true" ]; then
-            # 1. Stealth & clean build identity
+            # 1. Stealth & clean build identity (keep IKCONFIG_PROC=y for Android 10 VINTF;
+            #    kernel/Makefile strips KSU/SUSFS and hides SYSVIPC in /proc/config.gz)
             $SC --disable LOCALVERSION_AUTO
             $SC --set-str LOCALVERSION "-perf"
-            $SC --disable IKCONFIG_PROC
+            $SC --enable IKCONFIG
+            $SC --enable IKCONFIG_PROC
 
             # 2. TCP BBR + FQ + WireGuard + nftables
             $SC --enable TCP_CONG_ADVANCED
@@ -294,6 +296,7 @@ jobs:
             echo "=== Pre-build config assertions (extra_features) ==="
             for req in \
               'CONFIG_LOCALVERSION="-perf"' \
+              'CONFIG_IKCONFIG_PROC=y' \
               'CONFIG_TCP_CONG_BBR=y' \
               'CONFIG_DEFAULT_TCP_CONG="bbr"' \
               'CONFIG_NET_SCH_FQ=y' \
@@ -325,7 +328,6 @@ jobs:
               grep -qx "$req" out/.config || { echo "MISSING CONFIG: $req"; exit 1; }
             done
             ! grep -qx 'CONFIG_LOCALVERSION_AUTO=y' out/.config || { echo "LOCALVERSION_AUTO still enabled"; exit 1; }
-            ! grep -qx 'CONFIG_IKCONFIG_PROC=y' out/.config || { echo "IKCONFIG_PROC still enabled"; exit 1; }
             ! grep -qx 'CONFIG_ANDROID_PARANOID_NETWORK=y' out/.config || { echo "ANDROID_PARANOID_NETWORK still enabled"; exit 1; }
             echo "[+] All pre-build extra_features config assertions passed!"
           fi
@@ -372,9 +374,16 @@ jobs:
               ])
 
           if os.environ.get("EXTRA_FEATURES") == "true":
+              import gzip
               krel = Path("kernel/out/include/config/kernel.release").read_text(encoding="utf-8").strip()
               print(f"[+] Built kernel.release: {krel}")
-              assert "-dirty" not in krel, f"kernel.release unexpectedly contains -dirty: {krel}"
+              assert "-dirty" not in krel and not krel.endswith("+"), f"Unexpected kernel.release suffix: {krel}"
+              ikcfg = gzip.decompress(Path("kernel/out/kernel/config_data.gz").read_bytes()).decode("utf-8", errors="ignore")
+              assert re.search(r"^CONFIG_IKCONFIG_PROC=y$", ikcfg, re.M), "CONFIG_IKCONFIG_PROC=y missing from config_data.gz"
+              assert re.search(r"^# CONFIG_SYSVIPC is not set$", ikcfg, re.M), "SYSVIPC not hidden in config_data.gz"
+              assert not re.search(r"^CONFIG_SYSVIPC=y$", ikcfg, re.M), "CONFIG_SYSVIPC=y leaked in config_data.gz"
+              assert not re.search(r"^(# )?CONFIG_(KSU|SUSFS)|KernelSU|susfs", ikcfg, re.M | re.I), "KSU/SUSFS leaked in config_data.gz"
+              print("[+] Sanitized /proc/config.gz (VINTF + stealth) verified!")
               assert_symbols("Extra features symbols", [
                   "bbr_register",
                   "wg_mod_init",

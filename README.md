@@ -11,7 +11,7 @@
 2. **ReSukiSU (BakaSU) + SUSFS v2.4.0 (4.9 non-GKI)**：
    - 集成最新的 `Baka-SU/BakaSU`（原 ReSukiSU）与 Linux 4.9 专用 SUSFS v2.4.0 补丁 + 7 处 inline hook。
 3. **增强特性包（`extra_features`，默认全部开启）**：
-   - **隐蔽与构建身份净化**：去掉 `-dirty` 后缀、关闭 `CONFIG_LOCALVERSION_AUTO`、保持官方风格 `4.9.186-perf` 与 `builder@mi-server`、关闭 `CONFIG_IKCONFIG_PROC`（不暴露 `/proc/config.gz`）、默认关闭 `KSU_SUSFS_ENABLE_LOG`（可在 workflow 参数按需开启）。
+   - **隐蔽与构建身份净化**：去掉 `-dirty` 与 `+` 后缀、关闭 `CONFIG_LOCALVERSION_AUTO`、保持官方风格 `4.9.186-perf` 与 `builder@mi-server`；保留 `CONFIG_IKCONFIG_PROC=y` 以满足 Android 10 VINTF 启动校验（避免开机弹窗），同时在 `kernel/Makefile` 生成 `/proc/config.gz` 时自动过滤所有 `KSU`/`SUSFS` 条目并将 `CONFIG_SYSVIPC` 伪装为未开启（实际运行内核仍启用 `CONFIG_SYSVIPC=y` 供容器使用）；默认关闭 `KSU_SUSFS_ENABLE_LOG`（可在 workflow 参数按需开启）。
    - **网络与内存增强**：默认拥塞控制切换为 **TCP BBR** + `fq`/`fq_codel` 队列、内置 **WireGuard** (`wireguard-linux-compat`) 内核态驱动、开启 **nftables** (`NF_TABLES` + IPv4/IPv6/INET/NAT/MASQ/REDIR/CT/COMPAT)、开启 **ZRAM LZ4 / LZ4HC + Writeback**。
    - **Realtek USB 千兆与 2.5G 网卡**：移植 `wget/realtek-r8152-linux` (`v2.22.1`) 覆盖 4.9 原版 `r8152.c`，支持 **RTL8152 / RTL8153 (1G)** 与 **RTL8156 / RTL8156B / RTL8156BG / RTL8157 (2.5G/5G)**，同时开启 ASIX AX88179、CDC-ECM/NCM、RNDIS、RTL8150 等常见 USB 网卡驱动。
    - **exFAT + NTFS + ISO / UDF 镜像挂载**：内置 `arter97/exfat-linux`（启用 Android SELinux 虚拟 xattr `u:object_r:exfat:s0`）、4.9 原生 `NTFS_FS + NTFS_RW` + `FUSE_FS`（可配合 `ntfs-3g` 完整读写）、`ISO9660 + Joliet + ZISOFS`、`UDF_FS`、`BLK_DEV_LOOP` 与中文/UTF-8 字符集。
@@ -57,9 +57,9 @@ git push
    ```
 3. **开机后验证新特性**（在 `adb shell` 下执行）：
    ```bash
-   # 1) 验证内核版本无 -dirty 且 /proc/config.gz 已隐藏
+   # 1) 验证内核版本为干净 4.9.186-perf，且 /proc/config.gz 已净化（不含 KSU/SUSFS 且 SYSVIPC 显示未开启）
    uname -a
-   ls -la /proc/config.gz
+   zcat /proc/config.gz | grep -iE 'CONFIG_KSU|SUSFS|KernelSU|SYSVIPC'
 
    # 2) 验证 BBR 与 WireGuard
    sysctl net.ipv4.tcp_congestion_control
